@@ -1,0 +1,3 @@
+Synthetic test note
+Patient name: Avery Example
+Follow-up: Call the clinic in two weeks.

@@ -1,0 +1,4 @@
+Synthetic test note
+Patient name: Avery Example
+Discharge date: 2026-12-01
+Follow-up: Call the clinic in two weeks.
