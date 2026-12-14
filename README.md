@@ -1,70 +1,196 @@
-Discharge Summary Pipeline
-A Spring Boot API that turns discharge-summary PDFs into structured JSON with page references. It reads digital text with Apache PDFBox, uses Groq vision OCR for pages flagged as scanned or image-heavy, and sends the page text to GPT-OSS 20B on Groq for structured extraction. The API also stores an encrypted copy of the original PDF and its metadata.
-What it returns
-- Page text in the original document order, with the page number and whether OCR was needed
-- Documented diagnoses, completed procedures, discharge medications, and follow-up instructions
-- A sourcePage for each extracted item and a documentId for retrieving the original PDF and its metadata
-Prerequisites
-- JDK 25 and the Maven Wrapper included in this repository
-- A running Microsoft SQL Server instance and a SQL login for the application database
-- A directory writable by the Spring Boot process
-- A Groq API key for OCR and structured extraction
-Clone the repository and confirm Maven is using JDK 25:
-git clone https://github.com/Muhammad-Usama-Nasir/discharge-summary-pipeline.git
-Set-Location discharge-summary-pipeline
+
+# Discharge Summary Pipeline
+
+A Spring Boot application that accepts discharge-summary PDFs, extracts text and clinical fields, and securely stores the original encrypted document for later retrieval.
+
+## Overview
+
+The application uses Apache PDFBox to inspect PDF pages and extract selectable text. Pages identified as scanned or image-heavy are rendered and processed with Groq vision OCR. The resulting text is then sent to a Groq language model for structured extraction.
+
+Each upload returns:
+
+- A document ID
+- Page number and extracted text for every page
+- OCR status for each page
+- Diagnoses, procedures, medications, and follow-up instructions
+- A source page for every extracted item
+
+## Technology
+
+- Java 25
+- Spring Boot 4.2
+- Apache PDFBox 3
+- Microsoft SQL Server
+- Hibernate/JPA
+- Groq OCR and extraction APIs
+- AES-256-GCM document encryption
+
+## Prerequisites
+
+Before starting the application, ensure you have:
+
+- JDK 25
+- Microsoft SQL Server
+- Maven (the included Maven Wrapper can be used instead)
+- A writable local storage directory
+- A Groq API key for OCR and model extraction
+
+Groq credentials are optional for PDFs that contain selectable text. OCR is unavailable when `GROQ_API_KEY` is not configured.
+
+## Database Setup
+
+Create an application database in SQL Server, for example:
+
+```sql
+CREATE DATABASE discharge_pipeline;
+```
+
+Review and execute `database-script.sql` against the target database. The database must provide:
+
+- An `encrypted_document` table compatible with the JPA entity
+- The `spGetDocs` stored procedure used for document retrieval
+- Permissions for the application login to read and write documents
+
+The application uses `spring.jpa.hibernate.ddl-auto=validate`, so the schema must match the entity before startup.
+
+## Configuration
+
+Configure the production profile with environment variables. Do not store real credentials or encryption keys in source-controlled configuration files.
+
+| Variable | Description |
+| --- | --- |
+| `SPRING_PROFILES_ACTIVE` | Set to `prod` for the production configuration. |
+| `DB_URL` | SQL Server JDBC connection URL. |
+| `DB_USERNAME` | SQL Server application login. |
+| `DB_PASSWORD` | SQL Server application password. |
+| `DOCUMENT_AES_KEY_B64` | Base64-encoded AES-256 key. It must decode to exactly 32 bytes. |
+| `DOCUMENT_STORAGE_ROOT` | Absolute path to a writable directory for encrypted PDF files. |
+| `GROQ_API_KEY` | Groq API key used for OCR and structured extraction. |
+| `APP_PORT` | HTTP port. Defaults to `9005`. |
+
+Generate a new AES key on Linux or macOS with:
+
+```bash
+openssl rand -base64 32
+```
+
+Save this key securely. The same key is required to decrypt every previously stored document.
+
+### Windows PowerShell
+
+```powershell
+$env:SPRING_PROFILES_ACTIVE = "prod"
+$env:DB_URL = "jdbc:sqlserver://localhost:1433;databaseName=discharge_pipeline;encrypt=true;trustServerCertificate=true"
+$env:DB_USERNAME = "app_login"
+$env:DB_PASSWORD = "replace-with-your-password"
+$env:DOCUMENT_AES_KEY_B64 = "replace-with-a-base64-encoded-32-byte-key"
+$env:DOCUMENT_STORAGE_ROOT = "D:\discharge-pipeline\documents"
+$env:GROQ_API_KEY = "replace-with-your-groq-api-key"
+$env:APP_PORT = "9005"
+```
+
+For production deployments, inject these values through the hosting platform or operating-system secrets manager rather than setting them directly in a shell script.
+
+## Run the Application
+
+Verify that Maven is using JDK 25:
+
+```powershell
 .\mvnw.cmd -v
-On Linux or macOS, use ./mvnw -v.
-1. Initialize SQL Server
-1. Create an application database, such as discharge_pipeline.
-2. Run the schema script against that database before starting Spring Boot. It should create dbo.encrypted_document and the stored procedures used by the repository, including spGetDocs.
-3. Grant the application login the permissions it needs to save and retrieve documents. Use the same database name in DB_URL.
-Open the schema script in SQL Server Management Studio, select the application database, and execute it. You can also run it from the repository root with sqlcmd:
-sqlcmd -S "localhost,1433" -d "discharge_pipeline" -U "setup_login" -b -i ".\sql\schema.sql"
-This command assumes the script is saved as sql/schema.sql. Use your actual script path if it differs. Hibernate uses ddl-auto=validate, so the schema must already exist at startup.
-2. Configure environment variables
-application-prod.properties reads these settings from the application's environment. Keep real passwords, API keys, and encryption keys outside Git.
-Variable	Value
-SPRING_PROFILES_ACTIVE	prod for the production configuration or dev for local development. The commands below use prod.
-DB_URL	SQL Server JDBC URL for the application database.
-DB_USERNAME	SQL Server application login.
-DB_PASSWORD	Password for the application login.
-DOCUMENT_AES_KEY_B64	Base64-encoded AES key that decodes to exactly 32 bytes. Use the original key when restoring existing encrypted documents.
-DOCUMENT_STORAGE_ROOT	Absolute path to a writable directory for encrypted documents.
-GROQ_API_KEY	Enables OCR and structured extraction. With an empty key, text-only PDFs can still return page text and uploads that require OCR return HTTP 503.
-APP_PORT	HTTP port. Defaults to 9005.
+```
 
+On Linux or macOS:
 
-The configured Groq models are qwen/qwen3.8-27b for OCR and openai/gpt-oss-20b for structured extraction.
-Example on Windows
-Run these commands in the same PowerShell session that will start the app. Replace the SQL Server hostname and login. The example JDBC URL expects a SQL Server certificate trusted by your JDK.
-$env:SPRING_PROFILES_ACTIVE = 'prod'
-$env:DB_URL = 'jdbc:sqlserver://sql.example.com:1433;databaseName=discharge_pipeline;encrypt=true;trustServerCertificate=false'
-$env:DB_USERNAME = 'app_login'
-$env:DOCUMENT_STORAGE_ROOT = 'D:\discharge-pipeline\documents'
-$env:APP_PORT = '9005'
+```bash
+./mvnw -v
+```
 
-$env:DB_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host 'SQL Server password' -AsSecureString)).Password
-$env:DOCUMENT_AES_KEY_B64 = [System.Net.NetworkCredential]::new('', (Read-Host 'Base64 AES key' -AsSecureString)).Password
-$env:GROQ_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Groq API key' -AsSecureString)).Password
-For a new installation on Linux or macOS, you can generate a key with openssl rand -base64 32. Save the generated key securely and reuse it on subsequent starts. When deploying, set the variables in the service or hosting platform that runs Java.
-3. Start the API
+Start the API:
+
+```powershell
 .\mvnw.cmd spring-boot:run
-On Linux or macOS, run ./mvnw spring-boot:run. With the default port and no custom context path, the API listens at http://localhost:9005.
-Try it with a synthetic PDF
-Method	Route	Purpose
-GET	/api/test	Check that the app responds.
-POST	/api/upload	Upload a PDF with multipart field file and return its document ID, page text, and extraction.
-GET	/api/metadata/{documentId}	Return the original PDF metadata as JSON.
-GET	/api/download/{documentId}	Download the decrypted original PDF.
+```
 
+Or:
 
-curl.exe --fail-with-body http://localhost:9005/api/test
-curl.exe --fail-with-body -F "file=@synthetic-discharge-summary.pdf" http://localhost:9005/api/upload
-Replace 42 with the documentId returned by the upload:
-curl.exe --fail-with-body http://localhost:9005/api/metadata/42
-curl.exe --fail-with-body -o document-42.pdf http://localhost:9005/api/download/42
-On Linux or macOS, use curl in place of curl.exe. In Postman, set the upload body to form-data, add a key named file, change its type to File, and select your PDF.
-Storage and demo scope
-The original PDF and its metadata are encrypted together with AES-256-GCM. The encrypted file lives under DOCUMENT_STORAGE_ROOT. SQL Server holds the relative path, key version, and per-document nonce. Restoring an existing document requires the encrypted file, its database record, and the matching AES key.
+```bash
+./mvnw spring-boot:run
+```
 
-Use synthetic documents for this prototype. Pages selected for OCR and document text used for extraction are sent to Groq. The prototype produces extraction results for review and requires access controls before deployment with real patient records.
+The default API address is `http://localhost:9005`.
+
+## API Endpoints
+
+| Method | Route | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/test` | Health check that returns `Hello, World!`. |
+| `POST` | `/api/upload` | Upload a PDF and return page text and structured extraction. |
+| `GET` | `/api/metadata/{documentId}` | Return metadata for an encrypted document. |
+| `GET` | `/api/download/{documentId}` | Download the decrypted original PDF. |
+
+### Test the API
+
+```bash
+curl --fail-with-body http://localhost:9005/api/test
+```
+
+Upload a PDF:
+
+```bash
+curl --fail-with-body \
+  -F "file=@discharge-summary.pdf" \
+  http://localhost:9005/api/upload
+```
+
+Retrieve metadata and download the document:
+
+```bash
+curl --fail-with-body http://localhost:9005/api/metadata/42
+curl --fail-with-body -o document-42.pdf http://localhost:9005/api/download/42
+```
+
+Replace `42` with the `documentId` returned by the upload endpoint. In Postman, set the upload body to `form-data`, add a key named `file`, and select `File` as its type.
+
+## Groq Models
+
+The production configuration uses:
+
+- OCR model: `qwen/qwen3.8-27b`
+- Extraction model: `openai/gpt-oss-20b`
+
+If the Groq key is missing:
+
+- Text-only PDFs can still be inspected and return page text.
+- Structured extraction is omitted.
+- Scanned or image-heavy PDFs return HTTP `503` because OCR cannot run.
+
+## Storage and Security
+
+For each document, the application:
+
+1. Constructs metadata containing the original filename, media type, size, and upload time.
+2. Encrypts the metadata and PDF together with AES-256-GCM.
+3. Writes the encrypted file beneath `DOCUMENT_STORAGE_ROOT`.
+4. Stores the relative file path, key version, and nonce in SQL Server.
+
+Decryption requires the matching database record, encrypted file, and encryption key. PDF files are limited to 20 MB per request and 25 MB per multipart request by the default application configuration.
+
+## Testing
+
+Run the test suite with:
+
+```powershell
+.\mvnw.cmd test
+```
+
+On Linux or macOS:
+
+```bash
+./mvnw test
+```
+
+## Prototype Scope
+
+This project is intended for controlled or demonstration use. Use synthetic documents when testing. PDF pages selected for OCR and extracted document text are sent to Groq.
+
+Before processing real patient records, add authentication and authorization, audit logging, encryption-key rotation, retention controls, and deployment-specific data protection and compliance measures.
