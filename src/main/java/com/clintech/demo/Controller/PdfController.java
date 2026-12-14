@@ -1,29 +1,18 @@
+
 package com.clintech.demo.Controller;
-
-import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.multipart.MultipartFile;
-import org.springframework.web.server.ResponseStatusException;
-
-import com.clintech.demo.DTO.PdfMetadata;
-import com.clintech.demo.DTO.UploadResponse;
-import com.clintech.demo.Service.EncryptionService;
-import com.clintech.demo.Service.EncryptionService.DecryptedPdf;
-import com.clintech.demo.Service.GroqDocumentClient;
-import com.clintech.demo.Service.PdfInspectionService;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.NoSuchElementException;
 
 import javax.imageio.ImageIO;
 
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
-
 import org.apache.pdfbox.rendering.ImageType;
 import org.apache.pdfbox.rendering.PDFRenderer;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
@@ -32,23 +21,39 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
-import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.server.ResponseStatusException;
+
+import com.clintech.demo.DTO.DecryptedPdf;
+import com.clintech.demo.DTO.PageResult;
+import com.clintech.demo.DTO.PdfMetadata;
+import com.clintech.demo.DTO.UploadResponse;
+import com.clintech.demo.Service.EncryptionService;
+import com.clintech.demo.Service.GroqDocumentClient;
+import com.clintech.demo.Service.PdfInspectionService;
 
 @RestController
 @RequestMapping("/api")
 public class PdfController {
 
-    private GroqDocumentClient groqDocClient;
-    private PdfInspectionService pdfInspectionService;
-    private EncryptionService encryptionService;
+    private final GroqDocumentClient groqDocClient;
+    private final PdfInspectionService pdfInspectionService;
+    private final EncryptionService encryptionService;
+    private final boolean groqConfigured;
 
-    public PdfController(GroqDocumentClient groqDocClient, PdfInspectionService pdfInspectionService,
-            EncryptionService encryptionService) {
+    public PdfController(
+            GroqDocumentClient groqDocClient,
+            PdfInspectionService pdfInspectionService,
+            EncryptionService encryptionService,
+            @Value("${groq.api-key:}") String groqApiKey) {
         this.groqDocClient = groqDocClient;
         this.pdfInspectionService = pdfInspectionService;
         this.encryptionService = encryptionService;
+        this.groqConfigured = !groqApiKey.isBlank();
     }
 
     @GetMapping("/test")
@@ -56,75 +61,83 @@ public class PdfController {
         return "Hello, World!";
     }
 
-    @SuppressWarnings("null")
     @PostMapping(path = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
-    public UploadResponse uploadDocument(@RequestParam("file") MultipartFile file) throws IOException {
-
+    public UploadResponse uploadDocument(
+            @RequestParam("file") MultipartFile file) throws IOException {
         if (file.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Upload a PDF");
         }
-
-        byte[] bytes = file.getBytes();
-
-        List<PdfInspectionService.PageResult> inspectedPages = pdfInspectionService.inspect(bytes);
-
-        Long documentId = encryptionService.savePdf(10001L, bytes, file.getOriginalFilename());
-
-        if (inspectedPages.stream().noneMatch(PdfInspectionService.PageResult::needsOcr)) {
-            return new UploadResponse(documentId, inspectedPages);
+        byte[] pdfBytes = file.getBytes();
+        List<PageResult> inspectedPages = pdfInspectionService.inspect(pdfBytes);
+        boolean needsOcr = inspectedPages.stream().anyMatch(PageResult::needsOcr);
+        if (needsOcr && !groqConfigured) {
+            throw new ResponseStatusException(
+                    HttpStatus.SERVICE_UNAVAILABLE,
+                    "This PDF needs OCR, but the Groq API key is missing");
         }
+        Long documentId = encryptionService.savePdf(
+                10001L, pdfBytes, file.getOriginalFilename());
+        List<PageResult> pages = needsOcr
+                ? readScannedPages(pdfBytes, inspectedPages)
+                : inspectedPages;
+        var extraction = groqConfigured
+                ? groqDocClient.extractClinicalFields(pages)
+                : null;
+        return new UploadResponse(documentId, pages, extraction);
+    }
 
-        List<PdfInspectionService.PageResult> results = new ArrayList<>(inspectedPages.size());
-
-        try (PDDocument pdf = Loader.loadPDF(bytes)) {
+    private List<PageResult> readScannedPages(
+            byte[] pdfBytes, List<PageResult> inspectedPages) throws IOException {
+        List<PageResult> pages = new ArrayList<>(inspectedPages.size());
+        try (PDDocument pdf = Loader.loadPDF(pdfBytes)) {
             PDFRenderer renderer = new PDFRenderer(pdf);
-
-            for (PdfInspectionService.PageResult page : inspectedPages) {
+            for (PageResult page : inspectedPages) {
                 if (!page.needsOcr()) {
-                    results.add(page);
+                    pages.add(page);
                     continue;
                 }
-
-                var image = renderer.renderImageWithDPI(page.pageNumber() - 1, 200, ImageType.RGB);
-
+                var image = renderer.renderImageWithDPI(
+                        page.pageNumber() - 1, 150, ImageType.RGB);
                 byte[] pngBytes;
                 try (var output = new ByteArrayOutputStream()) {
-                    ImageIO.write(image, "png", output);
+                    if (!ImageIO.write(image, "png", output)) {
+                        throw new IOException("Could not encode PDF page as PNG");
+                    }
                     pngBytes = output.toByteArray();
                 } finally {
                     image.flush();
                 }
-
-                String text = groqDocClient.readImage(pngBytes, MediaType.IMAGE_PNG_VALUE);
-                results.add(new PdfInspectionService.PageResult(page.pageNumber(), text, true));
+                String text = groqDocClient.readImage(
+                        pngBytes, MediaType.IMAGE_PNG_VALUE);
+                pages.add(new PageResult(page.pageNumber(), text, true));
             }
         }
 
-        return new UploadResponse(documentId, results);
+        return pages;
     }
 
     @GetMapping(path = "/metadata/{documentId}", produces = MediaType.APPLICATION_JSON_VALUE)
-    public ResponseEntity<PdfMetadata> viewMetadata(@PathVariable("documentId") long documentId) throws IOException {
-        DecryptedPdf document = findAndDecrypt(documentId);
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(document.metadata());
+    public ResponseEntity<PdfMetadata> viewMetadata(
+            @PathVariable("documentId") long documentId) throws IOException {
+        DecryptedPdf document = encryptionService.decryptPdf(documentId);
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .body(document.metadata());
     }
 
     @GetMapping(path = "/download/{documentId}", produces = MediaType.APPLICATION_PDF_VALUE)
-    public ResponseEntity<byte[]> downloadPdf(@PathVariable("documentId") long documentId) throws IOException {
-        DecryptedPdf document = findAndDecrypt(documentId);
-        String disposition = ContentDisposition.attachment().filename("document-" + documentId + ".pdf").build()
+    public ResponseEntity<byte[]> downloadPdf(
+            @PathVariable("documentId") long documentId) throws IOException {
+        DecryptedPdf document = encryptionService.decryptPdf(documentId);
+        String disposition = ContentDisposition.attachment()
+                .filename("document-" + documentId + ".pdf")
+                .build()
                 .toString();
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_PDF)
-                .contentLength(document.pdfBytes().length).header(HttpHeaders.CONTENT_DISPOSITION, disposition)
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .contentType(MediaType.APPLICATION_PDF)
+                .contentLength(document.pdfBytes().length)
+                .header(HttpHeaders.CONTENT_DISPOSITION, disposition)
                 .body(document.pdfBytes());
     }
-
-    private DecryptedPdf findAndDecrypt(long documentId) throws IOException {
-        try {
-            return encryptionService.decryptPdf(documentId);
-        } catch (NoSuchElementException ex) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Document not found", ex);
-        }
-    }
-
 }
